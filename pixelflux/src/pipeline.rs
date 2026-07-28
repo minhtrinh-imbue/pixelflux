@@ -12,7 +12,7 @@
 
 use crate::encoders::nvenc::NvencEncoder;
 use crate::encoders::oh264::Openh264Encoder;
-use crate::encoders::software::{encode_cpu, EncodedStripe, StripeState};
+use crate::encoders::software::{encode_cpu_into, EncodedStripe, StripeState};
 use crate::encoders::vaapi::VaapiEncoder;
 use crate::recording_sink::RecordingSink;
 use crate::RustCaptureSettings;
@@ -338,13 +338,29 @@ impl X11Pipeline {
     ///
     /// Vec of [`EncodedStripe`] — empty when nothing changed.
     pub fn process(&mut self, argb: &[u8], stride: usize) -> Vec<EncodedStripe> {
+        let out = std::sync::Mutex::new(Vec::new());
+        self.process_into(argb, stride, &|stripe| out.lock().unwrap().push(stripe));
+        let mut collected = out.into_inner().unwrap();
+        // Emission is worker-completion-ordered; keep this collected API y-ordered (the
+        // recording sink and the pipeline tests rely on the original contract).
+        collected.sort_by_key(|s| s.stripe_y_start);
+        collected
+    }
+
+    /// Streaming variant of [`Self::process`]: encoded stripes reach `sink` as their
+    /// workers finish (see `encode_cpu_into` for why -- the ordered collect made every
+    /// stripe wait for the frame's slowest). The hardware full-frame paths emit exactly
+    /// one stripe per frame, so for them streamed and collected are identical. Emission
+    /// order across a striped frame is unspecified; use [`Self::process`] where the
+    /// consumer needs y order (the recording sink).
+    pub fn process_into(&mut self, argb: &[u8], stride: usize, sink: &(dyn Fn(EncodedStripe) + Sync)) {
         let width = self.settings.width;
         let height = self.settings.height;
         let requested = self.pending_force_idr;
         let threshold = self.settings.damage_block_threshold;
         let duration = self.settings.damage_block_duration as i32;
 
-        let out = if !matches!(self.hw, X11Encoder::None) {
+        if !matches!(self.hw, X11Encoder::None) {
             let is_dirty = if self.settings.video_streaming_mode {
                 false
             } else {
@@ -376,22 +392,19 @@ impl X11Pipeline {
                 };
                 match res {
                     Ok(data) if !data.is_empty() => {
-                        vec![EncodedStripe {
+                        sink(EncodedStripe {
                             data,
                             data_type: 2,
                             stripe_y_start: 0,
                             stripe_height: height,
                             frame_id: self.frame_counter as i32,
-                        }]
+                        });
                     }
-                    Ok(_) => Vec::new(),
+                    Ok(_) => {}
                     Err(e) => {
                         eprintln!("[x11] HW encode error: {e}");
-                        Vec::new()
                     }
                 }
-            } else {
-                Vec::new()
             }
         } else {
             debug_assert_eq!(
@@ -402,7 +415,7 @@ impl X11Pipeline {
             let force_idr_all = requested
                 || (self.settings.output_mode == 1
                     && periodic_idr_due(&self.settings, self.frame_counter));
-            encode_cpu(
+            encode_cpu_into(
                 &mut self.stripes,
                 argb,
                 width,
@@ -413,12 +426,12 @@ impl X11Pipeline {
                 false,
                 true,
                 force_idr_all,
-            )
-        };
+                sink,
+            );
+        }
 
         self.pending_force_idr = false;
         self.frame_counter = self.frame_counter.wrapping_add(1);
-        out
     }
 }
 

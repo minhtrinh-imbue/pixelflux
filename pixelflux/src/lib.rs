@@ -3685,18 +3685,29 @@ impl ScreenCapture {
 
         // The Python callback is GIL-bound: run it on its own thread (as the
         // Wayland backend and pcmflux do) so encode(N+1) never serializes behind
-        // deliver(N). Bounded at one in-flight frame: a slower consumer
-        // backpressures the encoder by exactly one frame instead of growing a
-        // queue, and no frame is ever dropped.
-        let (deliver_tx, deliver_rx) = std::sync::mpsc::sync_channel::<Vec<EncodedStripe>>(1);
+        // deliver(N). Per-STRIPE now, not per-frame: a stripe reaches Python the
+        // moment its encoder worker finishes instead of waiting for the frame's
+        // slowest stripe (the old Vec was assembled by an ordered collect).
+        // Bounded and blocking, so a slower consumer still backpressures the
+        // encoder within ~two frames' worth of stripes and nothing is dropped.
+        let (deliver_tx, deliver_rx) = std::sync::mpsc::sync_channel::<EncodedStripe>(32);
         let deliver_handle = thread::spawn(move || {
             crate::boost_thread_priority(-10);
-            while let Ok(frame) = deliver_rx.recv() {
+            while let Ok(first) = deliver_rx.recv() {
+                // Drain whatever else already arrived into one batch so the GIL is
+                // taken once per burst, not once per stripe.
+                let mut batch = vec![first];
+                while batch.len() < 32 {
+                    match deliver_rx.try_recv() {
+                        Ok(s) => batch.push(s),
+                        Err(_) => break,
+                    }
+                }
                 if PY_SHUTDOWN.load(Ordering::Relaxed) {
                     continue;
                 }
                 Python::attach(|py| {
-                    for s in frame {
+                    for s in batch {
                         match Py::new(
                             py,
                             StripeFrame::new_owned_meta(
@@ -3720,10 +3731,10 @@ impl ScreenCapture {
         });
         let deliver_thread_id = deliver_handle.thread().id();
 
-        let on_frame = move |frame: Vec<EncodedStripe>| {
-            // Blocks only when the single slot is still occupied (consumer more
-            // than one frame behind); a dropped receiver (stop) discards.
-            let _ = deliver_tx.send(frame);
+        let on_stripe = move |stripe: EncodedStripe| {
+            // Blocks only when the channel is full (consumer several stripes
+            // behind); a dropped receiver (stop) discards.
+            let _ = deliver_tx.send(stripe);
         };
 
         let (tid_tx, tid_rx) = std::sync::mpsc::channel();
@@ -3731,7 +3742,7 @@ impl ScreenCapture {
         let handle = thread::spawn(move || {
             crate::boost_thread_priority(-15);
             let _ = tid_tx.send(thread::current().id());
-            let res = crate::x11::run_capture(rs, c2, etid_tx, on_frame);
+            let res = crate::x11::run_capture(rs, c2, etid_tx, on_stripe);
             c3.stop.store(true, Ordering::Release);
             if let Err(e) = res {
                 let msg = e.to_string();

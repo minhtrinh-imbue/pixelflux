@@ -691,6 +691,40 @@ pub fn encode_cpu(
     hash_damage: bool,
     force_idr_all: bool,
 ) -> Vec<EncodedStripe> {
+    let out = std::sync::Mutex::new(Vec::new());
+    encode_cpu_into(
+        stripes, raw_pixels, width, height, damage_rects, settings, frame_counter, use_gpu,
+        hash_damage, force_idr_all, &|stripe| out.lock().unwrap().push(stripe),
+    );
+    let mut collected = out.into_inner().unwrap();
+    // The streaming sink emits in worker-completion order; this collected API keeps its
+    // original y-ordered contract (the recording sink and tests rely on it).
+    collected.sort_by_key(|s| s.stripe_y_start);
+    collected
+}
+
+/// Streaming variant of [`encode_cpu`]: each encoded stripe is handed to `sink` the moment
+/// its worker finishes, instead of being collected (in y order) until the SLOWEST stripe
+/// completes. On an N-stripe frame the ordered collect made every finished stripe wait for
+/// the laggard before anything reached the consumer -- pure head-of-line latency, since
+/// stripes are independent on the wire (each carries its own y offset and the client
+/// decodes/paints them independently). Emission order across stripes is therefore
+/// UNSPECIFIED here; callers that require y order (the recording sink's muxed stream)
+/// should keep using [`encode_cpu`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_cpu_into(
+    stripes: &mut Vec<StripeState>,
+    raw_pixels: &[u8],
+    width: i32,
+    height: i32,
+    damage_rects: &[Rectangle<i32, Physical>],
+    settings: &RustCaptureSettings,
+    frame_counter: u16,
+    use_gpu: bool,
+    hash_damage: bool,
+    force_idr_all: bool,
+    sink: &(dyn Fn(EncodedStripe) + Sync),
+) {
     let num_cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -1043,9 +1077,15 @@ pub fn encode_cpu(
             }
     };
     if n_processing_stripes <= 1 {
-        stripes.iter_mut().enumerate().filter_map(&stripe_body).collect()
+        for stripe in stripes.iter_mut().enumerate().filter_map(&stripe_body) {
+            sink(stripe);
+        }
     } else {
-        stripes.par_iter_mut().enumerate().filter_map(&stripe_body).collect()
+        stripes
+            .par_iter_mut()
+            .enumerate()
+            .filter_map(&stripe_body)
+            .for_each(|stripe| sink(stripe));
     }
 }
 

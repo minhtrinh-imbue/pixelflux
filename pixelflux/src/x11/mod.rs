@@ -677,15 +677,15 @@ impl FramePool {
 /// 3. **Encode and hand off**: read the pooled surface directly through its raw pointer — sound
 ///    because the pool guarantees the surface is not reused until it is recycled — run
 ///    [`X11Pipeline::process`], recycle the surface BEFORE delivering so a slow consumer never holds a
-///    capture surface, then deliver any encoded stripes through `on_frame`.
+///    capture surface, then deliver each encoded stripe through `on_stripe` as it finishes.
 ///
 /// The optional Unix-socket recording sink (parity with the Wayland path) is bound ONCE here and
 /// owned outside the pipeline, so pipeline rebuilds on resize keep the socket listener and any
 /// attached recorders alive. It can only carry a single full-frame H.264 stream, so configurations
 /// that cannot produce one (JPEG output, or a striped CPU encoder) are warned about up front.
-fn encode_loop<F>(pool: &FramePool, controls: &Controls, settings: &RustCaptureSettings, on_frame: &mut F)
+fn encode_loop<F>(pool: &FramePool, controls: &Controls, settings: &RustCaptureSettings, on_stripe: &F)
 where
-    F: FnMut(Vec<EncodedStripe>),
+    F: Fn(EncodedStripe) + Sync,
 {
     let mut psettings = settings.clone();
     let recording_sink = RecordingSink::try_bind(&settings.recording_socket);
@@ -766,20 +766,38 @@ where
         }
 
         let buf = unsafe { std::slice::from_raw_parts(frame.ptr, frame.len) };
-        let stripes = pl.process(buf, frame.stride);
-        pool.recycle(frame.idx);
-        if !stripes.is_empty() {
-            frame_count += 1;
-            stripe_count += stripes.len() as u64;
-            if let Some(ref socket) = recording_sink {
+        if let Some(ref socket) = recording_sink {
+            // Recording needs y-ordered stripes for its muxed stream, so it keeps the
+            // ordered collect; recording + striped CPU encode is already rejected above.
+            let stripes = pl.process(buf, frame.stride);
+            pool.recycle(frame.idx);
+            if !stripes.is_empty() {
+                frame_count += 1;
+                stripe_count += stripes.len() as u64;
                 for stripe in &stripes {
                     let _ = socket.write_encoded_frame(stripe);
                 }
                 if socket.should_force_idr() {
                     controls.force_idr.store(true, Ordering::Relaxed);
                 }
+                for stripe in stripes {
+                    on_stripe(stripe);
+                }
             }
-            on_frame(stripes);
+        } else {
+            // Stream each stripe to the consumer the moment its worker finishes -- an
+            // early stripe no longer waits out the frame's slowest before delivery.
+            let emitted = std::sync::atomic::AtomicU64::new(0);
+            pl.process_into(buf, frame.stride, &|stripe| {
+                emitted.fetch_add(1, Ordering::Relaxed);
+                on_stripe(stripe);
+            });
+            pool.recycle(frame.idx);
+            let emitted = emitted.into_inner();
+            if emitted > 0 {
+                frame_count += 1;
+                stripe_count += emitted;
+            }
         }
 
         let now = Instant::now();
@@ -804,7 +822,8 @@ where
 /// threads that overlap for throughput.
 ///
 /// This (the caller's) thread performs setup and then the capture loop; a spawned encode thread runs
-/// `encode_loop` and invokes `on_frame(stripes)` once per encoded frame. The split lets capture and
+/// `encode_loop` and invokes `on_stripe(stripe)` per encoded stripe as each worker finishes
+/// (y order across a frame is unspecified; stripes are independent on the wire). The split lets capture and
 /// encode overlap, and because frames are throttled/dropped as RAW frames before encode, the delivered
 /// H.264 stays a valid contiguous reference chain.
 ///
@@ -844,10 +863,10 @@ pub fn run_capture<F>(
     settings: RustCaptureSettings,
     controls: Arc<Controls>,
     encode_tid_tx: Sender<thread::ThreadId>,
-    on_frame: F,
+    on_stripe: F,
 ) -> Result<(), String>
 where
-    F: FnMut(Vec<EncodedStripe>) + Send + 'static,
+    F: Fn(EncodedStripe) + Send + Sync + 'static,
 {
     let (conn, screen_num) =
         x11rb::connect(None).map_err(|e| format!("X11 connect failed: {e}"))?;
@@ -902,8 +921,7 @@ where
     let encode_thread = thread::spawn(move || {
         crate::boost_thread_priority(-10);
         let _ = encode_tid_tx.send(thread::current().id());
-        let mut on_frame = on_frame;
-        encode_loop(&enc_pool, &enc_controls, &enc_settings, &mut on_frame);
+        encode_loop(&enc_pool, &enc_controls, &enc_settings, &on_stripe);
     });
 
     let mut next_frame = Instant::now();
